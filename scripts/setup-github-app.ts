@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
@@ -7,6 +6,7 @@ import { z } from "zod";
 import { GITHUB_APP_PATH } from "../lib/config";
 import { serve } from "./serve";
 import { GITHUB_API, appFileSchema, appJwt, githubRequest, readAppFile, type AppFile } from "../lib/github/app";
+import { openInBrowser } from "../lib/platform";
 
 const { values: args } = parseArgs({
   options: {
@@ -128,4 +128,4 @@ await serve(Number(args.port), async (request) => {
 });
 
 console.log(`open ${base}/ to create the GitHub App`);
-if (!args["no-open"]) execFile("open", [`${base}/`]);
+if (!args["no-open"]) openInBrowser(`${base}/`);

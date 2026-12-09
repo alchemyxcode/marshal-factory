@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { cpus, hostname, loadavg, totalmem } from "node:os";
 import { join } from "node:path";
@@ -12,23 +13,30 @@ import { sandboxReadiness } from "../lib/sandbox";
 import { connectStatus, readHarnesses, readProjects, readT3Runtime } from "../lib/t3-state";
 import { baseImageBuild } from "./base-image";
 import { message, withTimeout } from "./queue";
+import { isMac } from "../lib/platform";
 
 const run = promisify(execFile);
 const RUNNER_DIR = join(import.meta.dirname, "..");
 const text = async (cmd: string, args: string[], cwd?: string) =>
   (await run(cmd, args, { cwd, timeout: 5_000, maxBuffer: 1024 * 1024 })).stdout;
 
-export type Machine = { id: string; name: string; idFrom: "config" | "ioreg" | "hostname" };
+export type Machine = { id: string; name: string; idFrom: "config" | "ioreg" | "machine-id" | "hostname" };
 
-/** Falls back to the host name when ioreg fails, so the runner starts instead of crash-looping under launchd. */
-export async function identify(override?: string): Promise<Machine> {
-  const name = (await text("scutil", ["--get", "ComputerName"]).then((out) => out.trim(), () => "")) || hostname();
+/** macOS: the hardware UUID. Linux: /etc/machine-id. Falls back to the host name, so the runner starts instead of crash-looping. */
+export async function identify(override?: string, machineIdFile = "/etc/machine-id"): Promise<Machine> {
+  const name = isMac ? (await text("scutil", ["--get", "ComputerName"]).then((out) => out.trim(), () => "")) || hostname() : hostname();
   if (override) return { id: override, name, idFrom: "config" };
-  const uuid = await text("ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"]).then(
-    (out) => /"IOPlatformUUID" = "([^"]+)"/.exec(out)?.[1],
-    () => undefined,
-  );
-  return uuid ? { id: uuid, name, idFrom: "ioreg" } : { id: `hostname:${hostname()}`, name, idFrom: "hostname" };
+  if (isMac) {
+    const uuid = await text("ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"]).then(
+      (out) => /"IOPlatformUUID" = "([^"]+)"/.exec(out)?.[1],
+      () => undefined,
+    );
+    if (uuid) return { id: uuid, name, idFrom: "ioreg" };
+  } else {
+    const id = await readFile(machineIdFile, "utf8").then((out) => out.trim(), () => "");
+    if (/^[0-9a-f]{32}$/.test(id)) return { id: `machine-id:${id}`, name, idFrom: "machine-id" };
+  }
+  return { id: `hostname:${hostname()}`, name, idFrom: "hostname" };
 }
 
 let machine: Promise<Machine> | undefined;
@@ -46,6 +54,19 @@ export function parseVmStat(output: string, totalBytes: number) {
   const reclaimable = pages("free") + pages("inactive") + pages("speculative") + pages("purgeable");
   const usedBytes = totalBytes - reclaimable * pageSize;
   if (usedBytes < 0) throw new Error("vm_stat reports more reclaimable memory than the machine has");
+  return { usedBytes, totalBytes };
+}
+
+/** Linux: memory in use is total minus MemAvailable, the kernel's own estimate of what it can hand back. */
+export function parseMeminfo(output: string) {
+  const kb = (name: string) => {
+    const match = new RegExp(`^${name}:\\s+(\\d+) kB$`, "m").exec(output);
+    if (!match) throw new Error(`/proc/meminfo has no ${name} line`);
+    return Number(match[1]) * 1024;
+  };
+  const totalBytes = kb("MemTotal");
+  const usedBytes = totalBytes - kb("MemAvailable");
+  if (usedBytes < 0) throw new Error("/proc/meminfo reports more available memory than the machine has");
   return { usedBytes, totalBytes };
 }
 
@@ -67,8 +88,9 @@ const settle = <T>(collect: () => Promise<T>) => collect().catch((): typeof UNKN
 export function systemCollectors(capacity: () => Promise<Heartbeat["capacity"]>): HeartbeatCollectors {
   return {
     cpu: async () => ({ load1: loadavg()[0]!, cores: cpus().length }),
-    memory: async () => parseVmStat(await text("vm_stat", []), totalmem()),
-    disk: async () => parseDf(await text("df", ["-k", "/System/Volumes/Data"])),
+    memory: async () => (isMac ? parseVmStat(await text("vm_stat", []), totalmem()) : parseMeminfo(await readFile("/proc/meminfo", "utf8"))),
+    // -P makes GNU df print the same "1024-blocks" header as macOS.
+    disk: async () => parseDf(await (isMac ? text("df", ["-k", "/System/Volumes/Data"]) : text("df", ["-Pk", "/"]))),
     capacity,
   };
 }

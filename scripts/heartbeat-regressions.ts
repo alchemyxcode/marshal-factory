@@ -1,6 +1,6 @@
 import "./test-guard";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -9,7 +9,7 @@ const { db } = await import("../db/client");
 const { jobs, machines } = await import("../db/schema");
 const { isOnline, heartbeatSchema, inventorySchema, parseHeartbeat } = await import("../lib/machine");
 const { parseConnectStatus, readProjects } = await import("../lib/t3-state");
-const { collectHeartbeat, createBeat, identify, inventoryReporter, parseDf, parseOrigin, parseVmStat, writeHeartbeat, writeInventory } = await import("../runner/heartbeat");
+const { collectHeartbeat, createBeat, identify, inventoryReporter, parseDf, parseMeminfo, parseOrigin, parseVmStat, writeHeartbeat, writeInventory } = await import("../runner/heartbeat");
 const { claimLaunch, releaseLaunch } = await import("../runner/ops");
 const { linearJob } = await import("./fixtures");
 
@@ -99,13 +99,36 @@ const path = process.env.PATH;
 process.env.PATH = "/nonexistent";
 try {
   assert.deepEqual(
-    await identify(),
+    await identify(undefined, "/nonexistent/machine-id"),
     { id: `hostname:${hostname()}`, name: hostname(), idFrom: "hostname" },
-    "without ioreg the runner falls back to the host name instead of crashing",
+    "without ioreg or a machine-id the runner falls back to the host name instead of crashing",
   );
 } finally {
   process.env.PATH = path;
 }
+
+if (process.platform !== "darwin") {
+  const dir = mkdtempSync(join(tmpdir(), "machine-id-"));
+  try {
+    const file = join(dir, "machine-id");
+    writeFileSync(file, "0123456789abcdef0123456789abcdef\n");
+    assert.deepEqual(
+      await identify(undefined, file),
+      { id: "machine-id:0123456789abcdef0123456789abcdef", name: hostname(), idFrom: "machine-id" },
+      "Linux identifies the machine by /etc/machine-id",
+    );
+    writeFileSync(file, "not-an-id\n");
+    assert.equal((await identify(undefined, file)).idFrom, "hostname", "a malformed machine-id falls back to the host name");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const meminfo = "MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    6000000 kB\nBuffers:          200000 kB\n";
+assert.deepEqual(parseMeminfo(meminfo), { usedBytes: 10_000_000 * 1024, totalBytes: 16_000_000 * 1024 }, "Linux memory in use is total minus MemAvailable");
+assert.throws(() => parseMeminfo("MemTotal: 100 kB\n"), /MemAvailable/, "a meminfo without MemAvailable is refused");
+const gnuDf = "Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/nvme0n1p2   491134216 201234567 264879461      44% /\n";
+assert.deepEqual(parseDf(gnuDf), { freeBytes: 264879461 * 1024, totalBytes: 491134216 * 1024 }, "GNU df -P output parses like macOS df -k");
 
 const at = new Date("2026-10-24T12:00:00Z");
 assert.equal(isOnline(new Date(at.getTime() - 269_000), at.getTime()), true, "269 s ago is online");
